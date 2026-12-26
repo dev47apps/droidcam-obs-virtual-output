@@ -1,0 +1,9 @@
+{
+    "name": "droidcam-virtual-output",
+    "display_name": "DroidCam Virtual Output",
+    "description": "Connects OBS Studio with the DroidCam virtual output drivers.",
+    "authors": ["Dev47Apps"],
+    "version": "0.3.0",
+    "has_banner": false,
+    "has_icon": false
+}

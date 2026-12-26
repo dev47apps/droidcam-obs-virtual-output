@@ -34,7 +34,7 @@ QAction *auto_start_action;
 QAction *tools_menu_action;
 #endif
 
-const char *PluginVer  = "022";
+const char *PluginVer  = "030";
 const char *PluginName = "DroidCam Virtual Output";
 obs_output_t *droidcam_virtual_output = NULL;
 config_t *obs_config = NULL;
@@ -111,13 +111,40 @@ static inline int to_channels(enum speaker_layout speaker_layout) {
     }
 }
 
+static void crossfade_audio(uint8_t *dst, DataPacket *p1, DataPacket *p2, int channels) {
+    auto out = (int16_t *)dst;
+    auto a = (const int16_t *)p1->data;
+    auto b = (const int16_t *)p2->data;
+
+    if (p1->frames < 2 || p1->frames != p2->frames) {
+        memset(dst, 0, p1->used);
+        return;
+    }
+
+    const size_t frames = p1->frames;
+    const float step = 1.0f / (frames - 1);
+
+    for (int i = 0; i < frames; i++) {
+        const float t = i * step;
+
+        for (int c = 0; c < channels; c++) {
+            const int j = i * channels + c;
+            out[j] = (int16_t)(a[j] + (b[j] - a[j]) * t);
+        }
+    }
+}
+
+// 4 x 1024 frames at 48kHz ≈ 85ms cushion
 #define AUDIO_CUSHION 4
+#define AUDIO_QUEUE_MAX 64
 
 static void *audio_thread(void *data) {
     droidcam_output_plugin *plugin = reinterpret_cast<droidcam_output_plugin *>(data);
     dlog("audio_thread start");
 
     int waiting = 0;
+    auto &queue = plugin->audioDataQueue;
+
     while ((os_event_timedwait(plugin->stop_signal, 5) != 0) && (plugin->pAudioData))
     {
         if (!plugin->have_audio) {
@@ -125,30 +152,39 @@ static void *audio_thread(void *data) {
             continue;
         }
 
+        if (plugin->pAudioHeader->data_valid)
+            continue;
+
+        std::lock_guard<std::mutex> lock(queue.mutex);
+        const size_t ready_count = queue.readyQueue.size();
+
         if (waiting) {
-            if (plugin->audioDataQueue.readyQueue.size() < AUDIO_CUSHION)
+            if (ready_count < AUDIO_CUSHION)
                 continue;
 
             waiting = 0;
         }
-        else {
-            if (plugin->audioDataQueue.readyQueue.size() == 0)
-                waiting = 1;
-        }
 
-        if (plugin->pAudioHeader->data_valid)
-            continue;
-
-        plugin->audioDataQueue.lock();
-        DataPacket *packet = plugin->audioDataQueue.pull_ready_packet();
+        DataPacket *packet = queue.pull_ready_packet();
         if (packet) {
-            memcpy(plugin->pAudioData, packet->data, packet->used);
+
+            if (ready_count > AUDIO_CUSHION) {
+                ilog("Merging audio packets, queue size is: %zu", ready_count);
+                const int channels = to_channels(plugin->audio_conv.speakers);
+                DataPacket *packet_next = queue.pull_ready_packet();
+                crossfade_audio(plugin->pAudioData, packet, packet_next, channels);
+                queue.push_empty_packet(packet_next);
+            } else {
+                memcpy(plugin->pAudioData, packet->data, packet->used);
+            }
+
             plugin->pAudioHeader->data_valid = 1;
-            plugin->audioDataQueue.push_empty_packet(packet);
+            queue.push_empty_packet(packet);
         } else {
+            waiting = 1;
+            // TODO: PLC here
             dlog("missed frame");
         }
-        plugin->audioDataQueue.unlock();
     }
 
     dlog("audio_thread end");
@@ -228,14 +264,17 @@ static void *control_thread(void *data) {
             ah->info.control == CONTROL
             && ah->info.checksum == (ah->info.sample_rate ^ ah->info.channels);
 
-        //dlog("audio queue size: %d / %d",
-        //    (int) plugin->audioDataQueue.emptyQueue.size(),
-        //    (int) plugin->audioDataQueue.readyQueue.size());
+        //dlog("audio queues: empty count: %zu / ready count: %zu",
+        //    plugin->audioDataQueue.emptyQueue.size(),
+        //    plugin->audioDataQueue.readyQueue.size());
 
         if (!have_video && !have_audio) {
             if (obs_output_active(plugin->output)) {
                 ilog("webcam became inactive");
                 obs_output_end_data_capture(plugin->output);
+                plugin->audioDataQueue.lock();
+                plugin->audioDataQueue.clear();
+                plugin->audioDataQueue.unlock();
             }
 
             continue;
@@ -514,20 +553,24 @@ static void on_audio(void *data, struct audio_data *frame) {
     if (plugin->have_audio) {
 
         #ifdef _WIN32
-        if (plugin->audioDataQueue.readyQueue.size() < AUDIO_CUSHION) {
-            const int frames = frame->frames > DEF_FRAMES ? DEF_FRAMES : frame->frames;
-            const int size = frames * plugin->audio_frame_size_bytes;
+        std::lock_guard<std::mutex> lock(plugin->audioDataQueue.mutex);
+        if (plugin->audioDataQueue.readyQueue.size() >= AUDIO_QUEUE_MAX) {
+            auto &queue = plugin->audioDataQueue;
+            queue.push_empty_packet(queue.pull_ready_packet());
+        }
 
-            plugin->audioDataQueue.lock();
+        const int frames = frame->frames > DEF_FRAMES ? DEF_FRAMES : frame->frames;
+        const int size = frames * plugin->audio_frame_size_bytes;
+        if (size) {
+
             DataPacket *packet = plugin->audioDataQueue.pull_empty_packet(size);
             memcpy(packet->data, frame->data[0], size);
             packet->used = size;
+            packet->frames = frames;
             // packet->pts = frame->timestamp;
             plugin->audioDataQueue.push_ready_packet(packet);
-            plugin->audioDataQueue.unlock();
         }
         #endif // _WIN32
-
     }
 }
 
@@ -540,7 +583,7 @@ struct obs_output_info droidcam_virtual_output_info;
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("droidcam-virtual-output", "en-US")
-MODULE_EXPORT const char *obs_module_description(void) {
+MODULE_EXPORT const char *obs_module_name(void) {
     return PluginName;
 }
 

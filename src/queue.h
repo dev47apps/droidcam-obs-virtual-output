@@ -1,13 +1,14 @@
 // Copyright (C) 2022 DEV47APPS, github.com/dev47apps
 #pragma once
 
-#include <vector>
+#include <deque>
 #include <mutex>
 
 struct DataPacket {
     uint8_t *data;
     size_t size;
     size_t used;
+    size_t frames;
     uint64_t pts;
 
     DataPacket(size_t new_size) {
@@ -29,8 +30,8 @@ struct DataPacket {
 };
 
 struct DataQueue {
-    std::vector<DataPacket*> readyQueue;
-    std::vector<DataPacket*> emptyQueue;
+    std::deque<DataPacket*> readyQueue;
+    std::deque<DataPacket*> emptyQueue;
     size_t alloc_count;
     std::mutex mutex;
 
